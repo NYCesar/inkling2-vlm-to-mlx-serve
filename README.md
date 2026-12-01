@@ -1,6 +1,8 @@
 # inkling2-vlm-to-mlx-serve
 
-Losslessly repack any `mlx-vlm` **Inkling 2 Mini** (`inkling2_loop`) checkpoint into the native **`mlx-lm` / [`mlx-serve`](https://github.com/ddalcu/mlx-serve)** layout—in seconds, with **zero re-quantization** and **zero re-download**.
+Losslessly repack `mlx-vlm` **Inkling 2 Mini** (`inkling2_loop`) checkpoints into the native **`mlx-lm` (PR #2086+) / [`mlx-serve`](https://github.com/ddalcu/mlx-serve)** layout—in seconds, with **zero re-quantization** of trunk weights and **zero re-download**.
+
+Supports native mixed NVFP4/MXFP8 + BF16 checkpoints, affine-quantized checkpoints (`mlx_vlm.convert -q`), and unquantized BF16 checkpoints (`mlx_vlm.convert -d`), along with vision towers (`projector_bias` and quantized mergers), DSpark MTP draft heads, and DFlash2 `drafter/` directories.
 
 ## Why this exists
 
@@ -9,23 +11,43 @@ Losslessly repack any `mlx-vlm` **Inkling 2 Mini** (`inkling2_loop`) checkpoint 
 - `model.llm.*` (Thinking Machines release layout)
 - `model.*` (oMLX oQ pack)
 
-Checkpoints created with `mlx_vlm convert --mtp` store tensors under `language_model.model.*` with split `switch_mlp.{gate_proj,up_proj}` banks, `weight_scale_2` NVFP4 outer scales, and `mtp/model.safetensors`, which causes `mlx-serve` to refuse the load with `Inkling2PackLayoutUnknown`.
+Checkpoints created with `mlx_vlm.convert --mtp` store tensors under `language_model.model.*` with split `switch_mlp.{gate_proj,up_proj}` banks, `weight_scale_2` / `weight_global_scale` NVFP4 outer scales, and MTP weights in `<mlx-path>-mtp/model.safetensors` (or `<mlx-path>/mtp/model.safetensors` when `--mtp-output <mlx-path>/mtp` is passed), which causes `mlx-serve` to refuse the load with `Inkling2PackLayoutUnknown`.
 
-This tool remaps those tensors **losslessly** into `mlx-serve`'s native `mlx-lm` layout so you can run your existing local checkpoint on `mlx-serve` with M5 NAX kernels, bundled DSpark MTP block drafting, vision support, and prefix caching—without modifying `mlx-serve` or re-downloading ~20 GB of weights.
+This tool remaps those tensors **losslessly** into the native `mlx-lm` layout so you can run your existing local checkpoint on `mlx-serve` (with M5 NAX kernels, DSpark/DFlash2 drafting, vision support, and prefix caching) or `mlx-lm` (PR #2086+)—without modifying `mlx-serve` or re-downloading ~20 GB of weights.
+
+## Installation
+
+Requires Python 3.10+ and `mlx` (`>= 0.32.5`) on Apple Silicon.
+
+Install as a CLI tool (exposes `inkling2-vlm-to-mlx-serve`):
+
+```bash
+# With uv
+uv tool install .
+# or run inside a project checkout
+uv sync && uv run inkling2-vlm-to-mlx-serve --help
+
+# Or with pip
+pip install .
+```
+
+You can also run the repo-root script directly without installing (using an environment that already has `mlx`):
+
+```bash
+python3 convert.py --help
+```
 
 ## Quickstart
 
-Requires Python 3.10+ and `mlx` (`>= 0.32.5`) on Apple Silicon:
-
 ```bash
 # 1. Validate a local mlx-vlm Inkling 2 Mini checkpoint without writing files
-python3 convert.py \
+inkling2-vlm-to-mlx-serve \
   --src ~/.cache/huggingface/hub/models--<org>--<model>/snapshots/<rev> \
   --dst ~/.mlx-serve/models/<org>/<model> \
   --dry-run
 
 # 2. Repack losslessly (~4–6s on Apple Silicon SSD)
-python3 convert.py \
+inkling2-vlm-to-mlx-serve \
   --src ~/.cache/huggingface/hub/models--<org>--<model>/snapshots/<rev> \
   --dst ~/.mlx-serve/models/<org>/<model>
 
@@ -33,25 +55,37 @@ python3 convert.py \
 mlx-serve --serve --model-dir ~/.mlx-serve/models --max-concurrent 4 --metrics
 ```
 
-Pass `--copy-assets` if you plan to move `--dst` to another machine or remove `--src` later (by default, tokenizer files, chat template, and `mtp.safetensors` are symlinked).
+## CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--src PATH` | *(required)* | Source `mlx-vlm` Inkling 2 Mini (`inkling2_loop`) checkpoint directory. |
+| `--dst PATH` | *(required)* | Output directory (e.g. `~/.mlx-serve/models/<org>/<model>`). Must not overlap `--src` or the MTP source. |
+| `--shard-gb FLOAT` | `4.5` | Target maximum safetensors shard size in GiB (`> 0`, finite, `<= 1024`). Evaluated and saved one shard at a time to keep peak RAM low. |
+| `--mtp PATH` | auto | Explicit path to MTP draft weights (a `.safetensors` file or directory containing `model.safetensors`). Overrides auto-discovery of `<src>/mtp/model.safetensors`, `<src>/mtp.safetensors`, and sibling `<src>-mtp/model.safetensors`. |
+| `--copy-assets` | off | Copy tokenizer, template, dense MTP, and DFlash2 `drafter/` files instead of symlinking them (recommended if you plan to move `--dst` or remove `--src`). |
+| `--dry-run` | off | Validate arguments, `config.json`, shard index, assets, drafter weights, and tensor layout/scales without writing any files. |
+| `--overwrite` | off | Atomically replace an existing `--dst` via a sibling temporary staging directory (preserves the previous `--dst` intact if any error occurs). |
 
 ## What gets remapped
 
 | Component | `mlx-vlm` source | `mlx-lm` / `mlx-serve` target | Transform |
 |---|---|---|---|
-| LM head | `language_model.lm_head.weight` | `lm_head.weight` | Rename |
-| Embeddings & norms | `language_model.model.*` | `model.language_model.*` | Rename |
+| LM head | `language_model.lm_head.{weight,bias,scales,biases}` | `lm_head.{weight,bias,scales,biases}` | Rename |
+| Embeddings & norms | `language_model.model.embed_tokens.{weight,scales,biases}`, `embed_norm.weight`, `norm.weight`, `final_input.query` | `model.language_model.*` | Rename |
+| Dense attention & sconv linear projections | `self_attn.{q,k,v,o,r,gate,sink}_proj.{weight,bias,scales,biases}`, `self_attn.{k,v}_sconv.weight_proj.{weight,bias,scales,biases}` | `model.language_model.layers.<L>.*` | Rename (BF16 or quantized) |
 | Loop message queries | `language_model.model.message_queries` | `model.language_model.message_input.query` | Rename |
 | Loop message gates | `controllers.{attn,k,v,mlp}.{down,forget,gain}_weight` | `{q,k,v,mlp}_message_gate.{down_proj,forget_gate_proj,message_gate_proj}.weight` | Rename |
 | Short convolutions | `{attn,mlp}_sconv.conv.weight`, `self_attn.{k,v}_sconv.conv.weight` | `post_{attention,mlp}_convolution.conv1d.weight`, `self_attn.{k,v}_sconv.conv1d.weight` | Rename |
 | Attention scales / rel | `self_attn.{q_scale,rel_scale,rel_proj}` | `self_attn.{q_l2_clip.scale,rel_l2_clip.scale,rel_logits_proj.proj}` | Rename |
 | Router | `mlp.gate_weight`, `mlp.e_score_correction_bias` | `mlp.gate.weight`, `mlp.gate.e_score_correction_bias` | Rename |
-| MoE gate+up experts | `mlp.switch_mlp.{gate_proj,up_proj}.{weight,scales}` | `mlp.experts.gate_up_proj.{weight,scales}` | Interleave alternating `[gate, up]` rows (exact inverse of `_split_gate_up`) |
-| MoE NVFP4 outer scales (layers 0–19) | `mlp.switch_mlp.*.weight_scale_2` | `mlp.experts.*.global_scale` | `weight_scale_2 * 2688.0` (`6 * 448`); asserts `gate_proj == up_proj` |
-| MoE MXFP8 experts (layers 20–23) | `mlp.switch_mlp.down_proj.{weight,scales}` | `mlp.experts.down_proj.{weight,scales}` | Geometry-detected MXFP8 preserved as-is |
-| Vision tower | `vision_tower.*` (`position_embedding`, `proj_in`, `proj_out`) | `model.vision_tower.*` (`position_embedding.weight`, `merger.linear_1`, `merger.linear_2`) | Rename |
-| DSpark MTP drafter | `mtp/model.safetensors` | `mtp.safetensors` | Symlink (or copy with `--copy-assets`) |
-| `config.json` | Contains `mlx-vlm` per-layer `quantization` map | Strips `quantization` / `quantization_config` | Preserves BF16 dense projections + geometry-detected NVFP4/MXFP8 experts |
+| MoE gate+up experts | `mlp.switch_mlp.{gate_proj,up_proj}.{weight,scales,biases}` | `mlp.experts.gate_up_proj.{weight,scales,biases}` | Interleave alternating `[gate, up]` rows (exact inverse of `_split_gate_up`); `.scales`/`.biases` optional (supports NVFP4, MXFP8/MXFP4, affine, and BF16) |
+| MoE down experts | `mlp.switch_mlp.down_proj.{weight,scales,biases}` | `mlp.experts.down_proj.{weight,scales,biases}` | Rename (all layers; `.scales`/`.biases` optional for NVFP4, MXFP8/MXFP4, affine, and BF16) |
+| MoE NVFP4 outer scales | `mlp.switch_mlp.*.{weight_scale_2,weight_global_scale}` | `mlp.experts.*.global_scale` | `weight_scale_2 * 2688.0` or `2688.0 / weight_global_scale` (`6 * 448`), broadcast to 1-D `(E,)` `float32`; asserts `gate_proj == up_proj` |
+| Vision tower | `vision_tower.embeddings.position_embedding`, `vision_tower.proj_in.*`, `vision_tower.proj_out.*`, `vision_tower.*` | `model.vision_tower.embeddings.position_embedding.weight`, `model.vision_tower.merger.linear_1.*`, `model.vision_tower.merger.linear_2.*`, `model.vision_tower.*` | Prefix rename (preserves `.weight`, `.bias`, `.scales`, `.biases`) |
+| DSpark MTP drafter | `mtp/model.safetensors`, `mtp.safetensors`, `<src>-mtp/model.safetensors`, or `--mtp PATH` | `mtp.safetensors` | Symlink/copy if dense float; automatically dequantized to BF16 if quantized (`mlx_vlm.convert -q --mtp`) |
+| DFlash2 drafter | `drafter/` (`config.json`, `model.safetensors`) | `drafter/` | Preserved via symlink/copy (auto-dequantized to BF16 if quantized) |
+| `config.json` | `mlx-vlm` per-layer `quantization` (with `switch_mlp` paths) & nested `text_config.quantization_config` | Clean top-level MLX `quantization` + `quantization_config` (or omitted for pure BF16) | Drops stale `switch_mlp` paths and nested `text_config.quantization_config`; compatible with both `mlx-serve` and `mlx-lm` (PR #2086+) |
 
 ## Measured impact
 

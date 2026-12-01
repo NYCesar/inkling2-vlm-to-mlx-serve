@@ -1,13 +1,21 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "inkling2-vlm-to-mlx-serve"
 version = "0.1.0"
 description = "Losslessly repack mlx-vlm Inkling 2 Mini (inkling2_loop) checkpoints into mlx-serve / mlx-lm native layout"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "mlx>=0.32.5",
 ]
 
 [project.scripts]
-inkling2-vlm-to-mlx-serve = "convert:main"
+inkling2-vlm-to-mlx-serve = "inkling2_vlm_to_mlx_serve.cli:main"
+
+[tool.setuptools]
+packages = ["inkling2_vlm_to_mlx_serve"]
